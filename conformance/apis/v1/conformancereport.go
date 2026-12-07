@@ -19,6 +19,7 @@ package v1
 import (
 	"errors"
 	"fmt"
+	"net/mail"
 	"net/url"
 	"strings"
 
@@ -87,11 +88,29 @@ type Implementation struct {
 	// on a repository, but for projects without a publicly exposed repository a general support
 	// page URL can be provided.
 	Contact []string `json:"contact"`
+
+	// SecurityContact is a dedicated, actively monitored security email alias or
+	// mailing list for the project (e.g. `security@example.com` or
+	// `psirt@example.com`), used for reporting security vulnerabilities and
+	// sharing security advisories with the maintainers of the implementation.
+	// Personal email addresses should not be used.
+	//
+	// By submitting a conformance report with a SecurityContact email, the
+	// implementation agrees to abide by an NDA/embargo policy and avoid any form
+	// of early disclosure of security advisories released by Gateway API.
+	// Security advisories are shared on a best-effort basis; there is no
+	// guarantee that all potential security issues will be released in this way
+	// or with advance notice.
+	SecurityContact string `json:"securityContact"`
 }
 
 // Validate ensures that the Implementation struct has valid fields set.
 // See https://github.com/kubernetes-sigs/gateway-api/issues/2178.
 func (i *Implementation) Validate() error {
+	return i.validate()
+}
+
+func (i *Implementation) validate() error {
 	if i.Organization == "" {
 		return errors.New("implementation's organization cannot be empty")
 	}
@@ -110,6 +129,16 @@ func (i *Implementation) Validate() error {
 	if len(i.Contact) == 0 {
 		return errors.New("implementation's contact cannot be empty")
 	}
+	// Security Contact is not required until Gateway API v1.8
+	// TODO(youngnick): Uncomment this in v1.8. DO NOT change this without speaking to youngnick.
+	if i.SecurityContact == "" { //nolint // intentionally block forever
+		// return errors.New("implementation's securityContact cannot be empty")
+	}
+	if i.SecurityContact != "" {
+		if err := validateEmail(i.SecurityContact); err != nil {
+			return fmt.Errorf("implementation's securityContact is invalid: %w", err)
+		}
+	}
 	return nil
 }
 
@@ -122,7 +151,7 @@ func validateURL(rawURL string) error {
 		return fmt.Errorf("could not parse url: %w", err)
 	}
 	if !parsed.IsAbs() {
-		return errors.New("url must be absolute (missing scheme)")
+		return fmt.Errorf("url must be absolute (missing scheme) %s", rawURL)
 	}
 	if parsed.Scheme != "http" && parsed.Scheme != "https" {
 		return fmt.Errorf("url scheme must be http or https, got %q", parsed.Scheme)
@@ -133,73 +162,130 @@ func validateURL(rawURL string) error {
 	return nil
 }
 
-// IsConformant returns Result values for Gateway, Mesh, and an error that describes
-// if something went wrong.
-func (c *ConformanceReport) IsConformant(version string) (Result, Result, error) {
-	// Firstly, the Implementation struct must be valid.
-	if err := c.Validate(); err != nil {
-		return Failure, Failure, err
+// validateEmail ensures that rawEmail is a well-formed email address.
+func validateEmail(rawEmail string) error {
+	parsed, err := mail.ParseAddress(rawEmail)
+	if err != nil {
+		return fmt.Errorf("could not parse email: %w", err)
 	}
-
-	var returnErr error
-
-	gatewayResult := Failure
-	meshResult := Failure
-
-	// At least one profile must be valid for the report to be conformant.
-	for _, profile := range c.ProfileReports {
-		err := profile.IsConformant(version)
-		if err == nil {
-			// Assume this profile is good for now
-			profileResult := Success
-
-			// Do some additional checks here that require access to multiple parts
-			// of the report
-			// If the result was marked as partial, then it can only be partial.
-			if profile.Core.Result == Partial {
-				profileResult = Partial
-			}
-			// If there are Core skipped tests, then the profile can only ever be partial.
-			if len(profile.Core.SkippedTests) > 0 {
-				returnErr = errors.Join(returnErr, fmt.Errorf("core tests were skipped for %s", profile.Name))
-				profileResult = Partial
-			}
-
-			// Update the overall result with the temp result
-			if strings.HasPrefix(profile.Name, "MESH") {
-				meshResult = updateResult(meshResult, profileResult)
-			} else {
-				gatewayResult = updateResult(gatewayResult, profileResult)
-			}
-		} else {
-			// If there's errors, then this profile is counted as a Failure
-			// Update the overall results accordingly.
-			if strings.HasPrefix(profile.Name, "MESH") {
-				meshResult = updateResult(meshResult, Failure)
-			} else {
-				gatewayResult = updateResult(gatewayResult, Failure)
-			}
-			returnErr = errors.Join(returnErr, err)
-		}
+	if parsed.Address != rawEmail {
+		return errors.New("email must be a plain address without display name or angle brackets")
 	}
-	return gatewayResult, meshResult, returnErr
+	_, domain, ok := strings.Cut(parsed.Address, "@")
+	if !ok || !strings.Contains(domain, ".") || strings.HasPrefix(domain, ".") || strings.HasSuffix(domain, ".") {
+		return errors.New("email must include a valid domain")
+	}
+	return nil
 }
 
+// IsConformant returns Result values for Gateway, Mesh, and a slice of errors that describe
+// if something went wrong.
+//
+// Note that this does not use errors.Join because we need the errors to be presented without
+// newlines in eventual reports, and that's surprisingly difficult with Join-ed errors.
+func (c *ConformanceReport) IsConformant() (*Result, *Result, []error, []error) {
+	// All profiles must be conformant for the report to be conformant.
+	// For results, Failure > Partial > Success, and the greatest
+	// value will be used.
+	//
+	// So, if one profile is Partial, then Partial is the best you get,
+	// per traffic direction. So for Gateway and Mesh, Success or Partial are
+	// orthogonal. You can be Conformant for Gateway, and Partial for Mesh,
+	// or any other combination.
+
+	// Because of the above, we need to track the result per direction, as well
+	// as if the report contains a result at all for each direction.
+	// (otherwise we can't distinguish between "has Gateway, failed" and "does not
+	// have Gateway")
+	gatewayResult := Success
+	meshResult := Success
+
+	hasGateway := false
+	hasMesh := false
+
+	var gatewayErrs []error
+	var meshErrs []error
+
+	var totalSkips uint32
+
+	for _, profile := range c.ProfileReports {
+		profileResult, skips, errs := profile.IsConformant()
+		totalSkips += skips
+
+		if strings.HasPrefix(profile.Name, "MESH") {
+			hasMesh = true
+			if len(errs) > 0 {
+				meshErrs = append(meshErrs, errs...)
+			}
+			meshResult = updateResult(meshResult, profileResult)
+		} else {
+			hasGateway = true
+			if len(errs) > 0 {
+				gatewayErrs = append(gatewayErrs, errs...)
+			}
+			gatewayResult = updateResult(gatewayResult, profileResult)
+		}
+	}
+
+	// The Implementation struct must be valid.
+	if err := c.Validate(); err != nil {
+		if hasGateway {
+			gatewayErrs = append(gatewayErrs, fmt.Errorf("implementation details were not valid: %s", err))
+			gatewayResult = updateResult(gatewayResult, Failure)
+		}
+		if hasMesh {
+			meshErrs = append(meshErrs, fmt.Errorf("implementation details were not valid: %s", err))
+			meshResult = updateResult(meshResult, Failure)
+		}
+	}
+
+	// When we've checked all the profiles in a report, check to see how many test skips in total
+	// there were.
+	// As of v1.7, if there are more than 5 test skips in total, then the report is _not_ conformant,
+	// and will fail _both_ Mesh and Gateway conformance directions.
+	if totalSkips > 5 {
+		if hasGateway {
+			gatewayErrs = append(gatewayErrs, fmt.Errorf("too many tests were skipped across the report: %d ", totalSkips))
+			gatewayResult = updateResult(gatewayResult, Failure)
+		}
+		if hasMesh {
+			meshErrs = append(meshErrs, fmt.Errorf("too many tests were skipped across the report: %d ", totalSkips))
+			meshResult = updateResult(meshResult, Failure)
+		}
+	}
+
+	retGatewayResult := &gatewayResult
+
+	if !hasGateway {
+		retGatewayResult = nil
+	}
+
+	retMeshResult := &meshResult
+
+	if !hasMesh {
+		retMeshResult = nil
+	}
+
+	return retGatewayResult, retMeshResult, gatewayErrs, meshErrs
+}
+
+// updateResult updates the Result values after comparing them
+// For results, Failure > Partial > Success
 func updateResult(oldResult, newResult Result) Result {
 	if oldResult == newResult {
 		return oldResult
 	}
 
-	if oldResult == Success {
+	if oldResult == Failure {
 		return oldResult
 	}
 
 	if oldResult == Partial {
 		if newResult == Success {
-			return newResult
+			return oldResult
 		}
 		if newResult == Failure {
-			return oldResult
+			return newResult
 		}
 	}
 

@@ -339,15 +339,6 @@ These Java applications introduced the “jsessionid” cookie and session IDs e
 advanced features such as session migration, replication, and on demand session activation. It’s important for Gateway
 API to examine cookie use cases and history from Java APIs to ensure the API is designed appropriately.
 
-### Session Affinity in K8S Services
-
-Kubernetes provides an API that allows you to enable [session affinity](https://kubernetes.io/docs/reference/networking/virtual-ips/#session-affinity)
-on service objects. It ensures consistent sessions by utilizing the client's IP address and also offers the option to
-set a timeout for the maximum session duration. Implementations of Gateway API, such as service mesh use cases, may use
-the service IP directly. In these cases where both Kubernetes service session affinity and Gateway API session
-persistence are both enabled, the route MUST be rejected, and a status should be set describing the incompatibility of
-these two configurations.
-
 ## API
 
 In this section, we will explore the questions and design elements associated with a session persistence API.
@@ -376,7 +367,6 @@ type BackendSpec struct {
 // SessionPersistence defines the desired state of SessionPersistence.
 // +kubebuilder:validation:XValidation:message="AbsoluteTimeout must be specified when cookie lifetimeType is Permanent",rule="!has(self.cookie) || !has(self.cookie.lifetimeType) || self.cookie.lifetimeType != 'Permanent' || has(self.absoluteTimeout)"
 // +kubebuilder:validation:XValidation:message="cookie must be nil if type is not Cookie",rule="!has(self.cookie) || self.type == 'Cookie'"
-// +kubebuilder:validation:XValidation:message="cookie must be specified for Cookie type",rule="self.type != 'Cookie' || has(self.cookie)"
 // +kubebuilder:validation:XValidation:message="header must be nil if type is not Header",rule="!has(self.header) || self.type == 'Header'"
 // +kubebuilder:validation:XValidation:message="header must be specified for Header type",rule="self.type != 'Header' || has(self.header)"
 type SessionPersistence struct {
